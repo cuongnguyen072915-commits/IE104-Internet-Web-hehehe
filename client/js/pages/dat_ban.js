@@ -299,6 +299,7 @@ document.addEventListener("fb:ready", () => {
   calendarEl.addEventListener("click", (event) => {
     const navBtn = event.target.closest("[data-nav]");
     if (navBtn) {
+      event.stopPropagation();
       const monthDelta = Number(navBtn.dataset.nav);
       currentCalMonth = new Date(
         currentCalMonth.getFullYear(),

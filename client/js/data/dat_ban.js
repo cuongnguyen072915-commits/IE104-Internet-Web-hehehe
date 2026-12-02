@@ -118,7 +118,7 @@ window.FB_DAT_BAN = (function () {
   ];
 
   const MAX_GUESTS = 15; // Đặt trực tuyến tối đa 15 khách
-  const BOOK_AHEAD_DAYS = 30; // Số ngày được đặt trước
+  const BOOK_AHEAD_DAYS = 15; // Số ngày được đặt trước
   const DEPOSIT_RATE = 0.5; // Đặt cọc trước 50%
   const HOLD_MINUTES = 5; // Giữ bàn 5 phút khi sang bước thanh toán
   const HOTLINE = "1900 6868";

@@ -1,3 +1,8 @@
+const { requireLookupSession, getBookingDetailByCode } = require("./traCuu");
+
+const CUTOFF_HOURS = 24; // Phải đổi/hủy trước giờ ăn ít nhất 24 tiếng
+const MAX_RESCHEDULE = 1; // Chỉ được đổi lịch miễn phí tối đa 1 lần
+
 const express = require("express");
 const crypto = require("crypto");
 const { pool, cleanupExpiredBookings } = require("../db");
@@ -415,6 +420,257 @@ router.post("/", async (req, res) => {
       message: "Có lỗi phía máy chủ khi giữ bàn. Vui lòng thử lại.",
       detail: err.message,
     });
+  } finally {
+    client.release();
+  }
+});
+
+/* =====================================================================
+   API 5: POST /api/dat-ban/:code/doi-lich
+   Mục đích: Đổi ngày, suất giờ, bàn, số khách (trước 24h, tối đa 1 lần)
+   ===================================================================== */
+router.post("/:code/doi-lich", requireLookupSession, async (req, res) => {
+  const bookingCode = req.params.code;
+  const phone = req.lookupPhone;
+  const { date, slotId, tableId, guests } = req.body || {};
+
+  if (!isValidISODate(date) || !slotId || !tableId) {
+    return res
+      .status(400)
+      .json({
+        ok: false,
+        message: "Thiếu thông tin ngày, suất giờ hoặc bàn mới.",
+      });
+  }
+
+  const guestCount = Number(guests);
+  if (
+    !Number.isInteger(guestCount) ||
+    guestCount < MIN_GUESTS ||
+    guestCount > MAX_GUESTS
+  ) {
+    return res.status(400).json({
+      ok: false,
+      message: `Số khách phải từ ${MIN_GUESTS} đến ${MAX_GUESTS} người.`,
+    });
+  }
+
+  const client = await pool.connect();
+
+  try {
+    await cleanupExpiredBookings(client);
+
+    // 1. Tìm đơn đặt bàn đúng mã và đúng SĐT đã xác minh
+    const currentRes = await client.query(
+      `
+      SELECT reservation_id, booking_code, status, start_at, table_id, rescheduled_count
+      FROM reservations
+      WHERE booking_code = $1 AND customer_phone = $2
+      `,
+      [bookingCode, phone],
+    );
+
+    if (currentRes.rowCount === 0) {
+      return res
+        .status(404)
+        .json({
+          ok: false,
+          code: "NOT_FOUND",
+          message: "Không tìm thấy đơn đặt bàn.",
+        });
+    }
+
+    const current = currentRes.rows[0];
+
+    // 2. Kiểm tra các quy tắc nghiệp vụ (trạng thái, số lần đổi, mốc 24 giờ)
+    if (current.status !== "confirmed") {
+      return res.json({
+        ok: false,
+        code: "NOT_ALLOWED",
+        message: "Chỉ đơn đã xác nhận mới được đổi lịch.",
+      });
+    }
+
+    if ((current.rescheduled_count || 0) >= MAX_RESCHEDULE) {
+      return res.json({
+        ok: false,
+        code: "LIMIT",
+        message: "Đơn này đã sử dụng hết lượt đổi lịch miễn phí.",
+      });
+    }
+
+    const hoursUntilMeal =
+      (new Date(current.start_at).getTime() - Date.now()) / (1000 * 60 * 60);
+    if (hoursUntilMeal < CUTOFF_HOURS) {
+      return res.json({
+        ok: false,
+        code: "TOO_LATE",
+        message: "Chỉ hỗ trợ đổi lịch trực tuyến trước 24 giờ.",
+      });
+    }
+
+    // 3. Kiểm tra bàn mới & suất giờ mới có hợp lệ không
+    const tableResult = await client.query(
+      "SELECT table_id, seats FROM restaurant_tables WHERE table_id = $1 AND is_active = TRUE",
+      [tableId],
+    );
+    if (tableResult.rowCount === 0) {
+      return res
+        .status(404)
+        .json({ ok: false, message: `Không tìm thấy bàn ${tableId}.` });
+    }
+    if (guestCount > tableResult.rows[0].seats) {
+      return res.status(400).json({
+        ok: false,
+        message: `Bàn ${tableId} chỉ có ${tableResult.rows[0].seats} chỗ, không đủ cho ${guestCount} khách.`,
+      });
+    }
+
+    const slotResult = await client.query(
+      `
+      SELECT slot_id, start_time,
+             (EXTRACT(EPOCH FROM (end_time - start_time)) / 60)::int AS duration_min
+      FROM booking_slots
+      WHERE slot_id = $1 AND is_active = TRUE
+      `,
+      [slotId],
+    );
+    if (slotResult.rowCount === 0) {
+      return res
+        .status(404)
+        .json({ ok: false, message: "Suất giờ không tồn tại." });
+    }
+    const slot = slotResult.rows[0];
+
+    // 4. Kiểm tra bàn mới ở ngày & suất mới có bị đơn KHÁC đặt chưa
+    const conflictRes = await client.query(
+      `
+      SELECT 1
+      FROM reservations
+      WHERE table_id = $1
+        AND res_date = $2::date
+        AND slot_id = $3
+        AND status IN ('holding', 'pending', 'confirmed')
+        AND reservation_id <> $4
+      LIMIT 1
+      `,
+      [tableId, date, slotId, current.reservation_id],
+    );
+
+    if (conflictRes.rowCount > 0) {
+      return res.json({ ok: false, code: "TABLE_TAKEN", tableId });
+    }
+
+    // 5. Cập nhật lịch mới và lưu vết lịch cũ vào prev_start_at, prev_table_id
+    const newStartAt = `${date} ${slot.start_time}+07:00`;
+    await client.query(
+      `
+      UPDATE reservations
+      SET prev_start_at = start_at,
+          prev_table_id = table_id,
+          res_date = $1::date,
+          slot_id = $2,
+          start_at = $3::timestamptz,
+          duration_min = $4,
+          table_id = $5,
+          guests = $6,
+          rescheduled_count = COALESCE(rescheduled_count, 0) + 1,
+          updated_at = NOW()
+      WHERE reservation_id = $7
+      `,
+      [
+        date,
+        slot.slot_id,
+        newStartAt,
+        slot.duration_min || 90,
+        tableId,
+        guestCount,
+        current.reservation_id,
+      ],
+    );
+
+    const updatedBooking = await getBookingDetailByCode(client, bookingCode);
+    return res.json({ ok: true, booking: updatedBooking });
+  } catch (err) {
+    if (err.code === "23505") {
+      return res.json({ ok: false, code: "TABLE_TAKEN", tableId });
+    }
+    console.error("❌ [POST /doi-lich] Lỗi:", err.message);
+    return res
+      .status(500)
+      .json({
+        ok: false,
+        message: "Lỗi máy chủ khi đổi lịch.",
+        detail: err.message,
+      });
+  } finally {
+    client.release();
+  }
+});
+
+/* =====================================================================
+   API 6: POST /api/dat-ban/:code/huy
+   Mục đích: Hủy đơn đặt bàn trước 24h và ghi nhận hoàn 100% cọc
+   ===================================================================== */
+router.post("/:code/huy", requireLookupSession, async (req, res) => {
+  const bookingCode = req.params.code;
+  const phone = req.lookupPhone;
+  const client = await pool.connect();
+
+  try {
+    const currentRes = await client.query(
+      `
+      SELECT reservation_id, status, start_at, deposit_amount
+      FROM reservations
+      WHERE booking_code = $1 AND customer_phone = $2
+      `,
+      [bookingCode, phone],
+    );
+
+    if (currentRes.rowCount === 0) {
+      return res.status(404).json({ ok: false, code: "NOT_FOUND" });
+    }
+
+    const current = currentRes.rows[0];
+    const hoursUntilMeal =
+      (new Date(current.start_at).getTime() - Date.now()) / (1000 * 60 * 60);
+
+    if (current.status !== "confirmed") {
+      return res.json({ ok: false, code: "NOT_ALLOWED" });
+    }
+    if (hoursUntilMeal < CUTOFF_HOURS) {
+      return res.json({ ok: false, code: "TOO_LATE" });
+    }
+
+    const refundAmount = Number(current.deposit_amount || 0);
+
+    await client.query(
+      `
+      UPDATE reservations
+      SET status = 'cancelled',
+          refund_amount = $1,
+          cancelled_at = NOW(),
+          updated_at = NOW()
+      WHERE reservation_id = $2
+      `,
+      [refundAmount, current.reservation_id],
+    );
+
+    const updatedBooking = await getBookingDetailByCode(client, bookingCode);
+    return res.json({
+      ok: true,
+      booking: updatedBooking,
+      refund: refundAmount,
+    });
+  } catch (err) {
+    console.error("❌ [POST /huy] Lỗi:", err.message);
+    return res
+      .status(500)
+      .json({
+        ok: false,
+        message: "Lỗi máy chủ khi hủy bàn.",
+        detail: err.message,
+      });
   } finally {
     client.release();
   }

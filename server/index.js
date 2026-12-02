@@ -33,3 +33,5 @@ app.listen(PORT, async () => {
     console.error("❌ Kết nối Supabase THẤT BẠI:", err.message);
   }
 });
+const { router: traCuuRouter } = require("./routes/traCuu"); // <-- THÊM
+app.use("/api/tra-cuu", traCuuRouter); // <-- THÊM
